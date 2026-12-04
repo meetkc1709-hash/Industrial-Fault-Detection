@@ -3,6 +3,9 @@
 import streamlit as st
 import pandas as pd
 import joblib
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import precision_score, recall_score, f1_score
 from pathlib import Path
 
 # Step 9.3.2: Configure the website
@@ -25,6 +28,27 @@ def load_model():
     model = joblib.load(BASE_DIR / "models" / "random_forest_model.pkl")
     columns = joblib.load(BASE_DIR / "models" / "feature_columns.pkl")
     return model, columns
+
+@st.cache_resource
+def load_fault_models(data, columns):
+    features = ["Air temperature [K]", "Process temperature [K]",
+                "Rotational speed [rpm]", "Torque [Nm]", "Tool wear [min]", "Type"]
+    X = pd.get_dummies(data[features], columns=["Type"], dtype=int).reindex(columns=columns, fill_value=0)
+    train, test = train_test_split(data.index, test_size=0.2, random_state=42,
+                                  stratify=data["Machine failure"])
+    models, metrics = {}, []
+    for label in ["TWF", "HDF", "PWF", "OSF"]:
+        y = data[label]
+        clf = RandomForestClassifier(n_estimators=100, random_state=42,
+                                     class_weight="balanced", n_jobs=1)
+        clf.fit(X.loc[train], y.loc[train])
+        pred = clf.predict(X.loc[test])
+        models[label] = clf
+        metrics.append({"Fault": label, "Test positives": int(y.loc[test].sum()),
+                        "Precision": precision_score(y.loc[test], pred, zero_division=0),
+                        "Recall": recall_score(y.loc[test], pred, zero_division=0),
+                        "F1": f1_score(y.loc[test], pred, zero_division=0)})
+    return models, metrics
 
 df = load_data()
 model, feature_columns = load_model()
@@ -61,8 +85,7 @@ st.dataframe(df.head(10), use_container_width=True)
 # Step 9.3.8: Display current project status
 st.info(
     "Baseline Random Forest model loaded successfully. "
-    "Interactive fault prediction and additional analytics "
-    "will be added next."
+    "Failure-type analysis is available after prediction."
 )
 
 
@@ -171,3 +194,39 @@ if st.button("Predict Machine Failure"):
         "synthetic dataset, not a validated real-world "
         "equipment failure probability."
     )
+
+    st.divider()
+    st.subheader("Potential Failure Types")
+    st.caption("Independent fault classifiers trained on synthetic data. Scores are not calibrated probabilities and do not sum to 100%. Multiple faults may be flagged, or none.")
+    names = {"TWF": "Tool Wear Failure", "HDF": "Heat Dissipation Failure",
+             "PWF": "Power Failure", "OSF": "Overstrain Failure"}
+    inspections = {"TWF": "Inspect tool condition and wear.",
+                   "HDF": "Inspect cooling and temperature conditions.",
+                   "PWF": "Inspect spindle power and operating load.",
+                   "OSF": "Inspect mechanical loading and tool wear."}
+    try:
+        with st.spinner("Preparing cached failure-type models..."):
+            fault_models, fault_metrics = load_fault_models(df, feature_columns)
+        flagged = []
+        scores = []
+        for label, clf in fault_models.items():
+            score = float(clf.predict_proba(input_encoded)[0][list(clf.classes_).index(1)])
+            is_flagged = int(clf.predict(input_encoded)[0]) == 1
+            scores.append((label, score, is_flagged))
+        for label, score, is_flagged in sorted(scores, key=lambda x: x[1], reverse=True):
+            st.write(f"**{names[label]} ({label})** — {score:.2%}" + (" — Flagged" if is_flagged else " — Not flagged"))
+            st.progress(score)
+            if is_flagged:
+                flagged.append(label)
+                st.caption(inspections[label])
+        if not flagged:
+            st.info("No specific modeled fault was flagged. This does not rule out failure.")
+        if bool(flagged) != bool(prediction):
+            st.warning("The independent fault classifiers and overall model disagree. Treat the results as uncertain.")
+        with st.expander("Failure-type model evaluation (held-out test set)"):
+            st.dataframe(pd.DataFrame(fault_metrics), use_container_width=True)
+    except Exception as exc:
+        st.warning("Failure-type analysis is unavailable. The original prediction remains available.")
+        st.caption(str(exc))
+    st.info("Random Failure (RNF): not reliably predictable from the supplied operating measurements; no score is assigned.")
+    st.caption("Educational prototype only. Not a validated industrial diagnostic or safety system.")
